@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>תופי אוויר</title>
+<style>
+  :root{--bg:#07080c;--fg:#f2f4f8;--acc:#ffd166}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:-apple-system,system-ui,"Segoe UI",Arial,sans-serif;overflow:hidden;touch-action:none}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  video{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none}
+  #overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;background:rgba(7,8,12,.92);z-index:5;
+    padding-top:max(24px,env(safe-area-inset-top));padding-bottom:max(24px,env(safe-area-inset-bottom))}
+  #overlay h1{margin:0;font-size:30px}
+  #overlay p{margin:0;max-width:440px;line-height:1.55;color:#c5cad6;font-size:15px}
+  #overlay ul{margin:0;padding:0 18px 0 0;max-width:440px;text-align:right;color:#c5cad6;font-size:14px;line-height:1.6}
+  button{font:inherit;color:#111;background:var(--acc);border:0;border-radius:14px;padding:14px 28px;font-weight:700;font-size:18px}
+  button.small{padding:8px 12px;font-size:14px;border-radius:10px;background:rgba(255,255,255,.14);color:var(--fg);font-weight:600}
+  #status{min-height:20px;color:var(--acc);font-size:14px}
+  #bar{position:fixed;top:max(8px,env(safe-area-inset-top));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));display:none;gap:10px;align-items:center;z-index:4;
+    background:rgba(0,0,0,.45);border-radius:14px;padding:6px 10px;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font-size:13px}
+  #bar label{display:flex;align-items:center;gap:6px;white-space:nowrap}
+  #bar input[type=range]{width:90px}
+  #fps{margin-inline-start:auto;opacity:.7;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted autoplay></video>
+
+<div id="bar">
+  <button class="small" id="flip">החלף מצלמה</button>
+  <label>רגישות <input id="sens" type="range" min="0.5" max="2" step="0.05" value="1"></label>
+  <label>עוצמה <input id="vol" type="range" min="0" max="1" step="0.05" value="0.8"></label>
+  <button class="small" id="vidToggle">וידאו</button>
+  <span id="fps"></span>
+</div>
+
+<div id="overlay">
+  <h1>🥁 תופי אוויר</h1>
+  <p>המצלמה עוקבת אחרי <b>הידיים והרגליים</b> בלבד, והתופים מתנגנים בזמן אמת. שום דבר לא נשלח החוצה, הכל רץ על המכשיר.</p>
+  <ul>
+    <li>סובבו את האייפון לרוחב והניחו אותו על משטח יציב, בגובה החזה בערך.</li>
+    <li>עמדו במרחק של כשני מטרים, כך שכל הגוף נראה במסך, כולל כפות הרגליים.</li>
+    <li>ידיים: מכו כלפי מטה על העיגולים. רגל שמאל: היי־האט. רגל ימין: בייס. מספיק להרים ולהוריד את כף הרגל בחדות.</li>
+    <li>ודאו שמתג השקט בצד האייפון כבוי ושהעוצמה מוגברת.</li>
+    <li>אפשר גם לגעת בעיגולים באצבע כדי לבדוק את הצלילים.</li>
+  </ul>
+  <button id="start">התחל</button>
+  <div id="status"></div>
+</div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+const $ = id => document.getElementById(id);
+const canvas = $("c"), ctx = canvas.getContext("2d");
+const video = $("v");
+const statusEl = $("status");
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+
+/* ------------------------------------------------------------ Audio (synth) */
+let ac, master, noiseBuf;
+let volume = 0.8;
+
+function initAudio() {
+  ac = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
+  const comp = ac.createDynamicsCompressor();
+  master = ac.createGain();
+  master.gain.value = volume;
+  master.connect(comp);
+  comp.connect(ac.destination);
+  noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+  const d = noiseBuf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  // iOS: a playing <audio> element moves Web Audio to the "playback" channel so the silent switch doesn't mute it.
+  try {
+    const a = document.createElement("audio");
+    a.src = silentWav();
+    a.loop = true;
+    a.setAttribute("playsinline", "");
+    a.play().catch(() => {});
+  } catch (e) {}
+  if (ac.state !== "running") ac.resume();
+}
+
+function silentWav() {
+  const sr = 8000, n = 800, buf = new ArrayBuffer(44 + n * 2), dv = new DataView(buf);
+  const w = (o, s) => [...s].forEach((c, i) => dv.setUint8(o + i, c.charCodeAt(0)));
+  w(0, "RIFF"); dv.setUint32(4, 36 + n * 2, true); w(8, "WAVEfmt ");
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  w(36, "data"); dv.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+}
+
+function env(g, t, peak, dur) {
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0002), t + 0.002);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+}
+function noise(t, dur) {
+  const s = ac.createBufferSource();
+  s.buffer = noiseBuf; s.loop = true;
+  s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.05);
+  return s;
+}
+function filt(type, f, q = 0.7) {
+  const n = ac.createBiquadFilter();
+  n.type = type; n.frequency.value = f; n.Q.value = q;
+  return n;
+}
+function osc(type, f, t, dur) {
+  const o = ac.createOscillator();
+  o.type = type; o.frequency.setValueAtTime(f, t);
+  o.start(t); o.stop(t + dur + 0.05);
+  return o;
+}
+function chain(src, nodes, peak, t, dur) {
+  const g = ac.createGain();
+  env(g, t, peak, dur);
+  let n = src;
+  for (const x of nodes) { n.connect(x); n = x; }
+  n.connect(g); g.connect(master);
+}
+
+const SOUNDS = {
+  kick(v, t) {
+    const o = osc("sine", 160, t, 0.5);
+    o.frequency.exponentialRampToValueAtTime(42, t + 0.14);
+    chain(o, [], v * 1.15, t, 0.45);
+    chain(noise(t, 0.02), [filt("lowpass", 900)], v * 0.35, t, 0.02);
+  },
+  snare(v, t) {
+    chain(noise(t, 0.22), [filt("highpass", 1400)], v * 0.75, t, 0.2);
+    const o = osc("triangle", 190, t, 0.14);
+    o.frequency.exponentialRampToValueAtTime(125, t + 0.1);
+    chain(o, [], v * 0.6, t, 0.12);
+  },
+  hat(v, t) { chain(noise(t, 0.08), [filt("highpass", 7500)], v * 0.5, t, 0.06); },
+  pedal(v, t) { chain(noise(t, 0.05), [filt("highpass", 6500)], v * 0.35, t, 0.035); },
+  tom(v, t, f) {
+    const o = osc("sine", f * 1.6, t, 0.5);
+    o.frequency.exponentialRampToValueAtTime(f, t + 0.12);
+    chain(o, [], v * 0.9, t, 0.42);
+    chain(noise(t, 0.03), [filt("bandpass", 1500)], v * 0.2, t, 0.03);
+  },
+  crash(v, t) {
+    chain(noise(t, 1.7), [filt("highpass", 4200)], v * 0.55, t, 1.6);
+    chain(noise(t, 1.0), [filt("bandpass", 7500, 0.8)], v * 0.35, t, 0.9);
+  },
+  ride(v, t) {
+    chain(noise(t, 1.0), [filt("bandpass", 9500, 1.1)], v * 0.3, t, 0.9);
+    for (const f of [341, 523, 797, 1130]) chain(osc("square", f, t, 0.7), [filt("highpass", 4500)], v * 0.05, t, 0.6);
+  },
+};
+
+/* ------------------------------------------------------------------- Pads */
+// x,y,r are fractions of the displayed video rectangle. "who" decides which limbs may hit it.
+const PADS = [
+  { id: "crash", x: .15, y: .20, r: .11, who: "hand", color: "#ffd166", label: "קראש",   fn: v => SOUNDS.crash(v, ac.currentTime) },
+  { id: "hihat", x: .15, y: .47, r: .11, who: "hand", color: "#06d6a0", label: "היי־האט", fn: v => SOUNDS.hat(v, ac.currentTime) },
+  { id: "tom1",  x: .37, y: .30, r: .10, who: "hand", color: "#4cc9f0", label: "טום 1",  fn: v => SOUNDS.tom(v, ac.currentTime, 210) },
+  { id: "tom2",  x: .62, y: .30, r: .10, who: "hand", color: "#4895ef", label: "טום 2",  fn: v => SOUNDS.tom(v, ac.currentTime, 160) },
+  { id: "snare", x: .38, y: .60, r: .12, who: "hand", color: "#ef476f", label: "סנייר",  fn: v => SOUNDS.snare(v, ac.currentTime) },
+  { id: "floor", x: .64, y: .60, r: .12, who: "hand", color: "#b388ff", label: "פלור",   fn: v => SOUNDS.tom(v, ac.currentTime, 105) },
+  { id: "ride",  x: .86, y: .22, r: .11, who: "hand", color: "#f8961e", label: "רייד",   fn: v => SOUNDS.ride(v, ac.currentTime) },
+  // foot pads are indicators; they are triggered by limb identity (left foot = hi-hat pedal, right foot = kick)
+  { id: "pedal", x: .28, y: .91, r: .08, who: "foot", color: "#06d6a0", label: "רגל שמאל · האט", fn: v => SOUNDS.pedal(v, ac.currentTime), footSide: "L" },
+  { id: "kick",  x: .62, y: .91, r: .09, who: "foot", color: "#ff595e", label: "רגל ימין · בייס", fn: v => SOUNDS.kick(v, ac.currentTime), footSide: "R" },
+];
+const padById = id => PADS.find(p => p.id === id);
+PADS.forEach(p => p.flash = 0);
+
+/* ----------------------------------------------------------- Layout/draw */
+let W = 0, H = 0, DPR = 1;
+let R = { x: 0, y: 0, w: 1, h: 1 };
+let mirror = true, facing = "user", showVideo = true;
+
+function layout() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const s = Math.min(W / vw, H / vh);
+  R = { w: vw * s, h: vh * s, x: (W - vw * s) / 2, y: (H - vh * s) / 2 };
+}
+window.addEventListener("resize", layout);
+window.addEventListener("orientationchange", () => setTimeout(layout, 250));
+
+function padCenter(p) {
+  let fx = p.x;
+  if (p.who === "foot" && !mirror) fx = 1 - fx; // un-mirrored view flips left/right
+  return { x: R.x + fx * R.w, y: R.y + p.y * R.h };
+}
+const padRadius = p => p.r * Math.min(R.w, R.h) * 1.15;
+
+function findHandPad(px, py, any = false) {
+  let best = null, bd = 1e9;
+  for (const p of PADS) {
+    if (!any && p.who !== "hand") continue;
+    const c = padCenter(p), d = Math.hypot(px - c.x, py - c.y);
+    if (d < padRadius(p) * 1.35 && d < bd) { best = p; bd = d; }
+  }
+  return best;
+}
+
+function trigger(p, v) {
+  if (!ac) return;
+  if (ac.state !== "running") ac.resume();
+  p.fn(clamp(v, 0.25, 1));
+  p.flash = 1;
+}
+
+/* ---------------------------------------------------------------- Tracking */
+const LIMBS = {
+  LH: { kind: "hand", ids: [15, 19], color: "#4cc9f0" },
+  RH: { kind: "hand", ids: [16, 20], color: "#4cc9f0" },
+  LF: { kind: "foot", ids: [27, 31], color: "#ff9f1c", pad: "pedal" },
+  RF: { kind: "foot", ids: [28, 32], color: "#ff9f1c", pad: "kick" },
+};
+for (const l of Object.values(LIMBS)) Object.assign(l, { x: 0, y: 0, t: 0, px: 0, py: 0, vis: false, armed: false, peak: 0, armT: 0, cool: 0, trail: [], valid: false });
+
+let sens = 1;
+const BASE_THR = { hand: 2.0, foot: 1.25 }; // torso-lengths per second (downward)
+let torsoPx = 200;
+
+function avgPoint(lms, ids) {
+  let x = 0, y = 0, n = 0, vis = 0;
+  for (const i of ids) {
+    const p = lms[i];
+    if (!p) continue;
+    const v = p.visibility ?? 1;
+    if (v < 0.35) continue;
+    x += p.x; y += p.y; n++; vis += v;
+  }
+  return n ? { x: x / n, y: y / n, ok: true } : { ok: false };
+}
+
+function process(lms, tNow) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  // torso length (shoulder mid → hip mid) in video pixels, used to normalise speed
+  const sh = avgPoint(lms, [11, 12]), hp = avgPoint(lms, [23, 24]);
+  if (sh.ok && hp.ok) {
+    const L = Math.hypot((sh.x - hp.x) * vw, (sh.y - hp.y) * vh);
+    if (L > 20) torsoPx = torsoPx * 0.9 + L * 0.1;
+  }
+  for (const k in LIMBS) {
+    const l = LIMBS[k];
+    const pt = avgPoint(lms, l.ids);
+    if (!pt.ok) { l.valid = false; l.armed = false; continue; }
+    const dt = (tNow - l.t) / 1000;
+    if (l.valid && dt > 0.004 && dt < 0.25) {
+      const vy = ((pt.y - l.y) * vh / dt) / torsoPx; // down = positive
+      const thr = BASE_THR[l.kind] / sens;
+      if (!l.armed) {
+        if (vy > thr && tNow > l.cool) { l.armed = true; l.peak = vy; l.armT = tNow; }
+      } else {
+        l.peak = Math.max(l.peak, vy);
+        if (vy < l.peak * 0.55 || tNow - l.armT > 350) {
+          fire(l, pt, l.peak / thr);
+          l.armed = false; l.cool = tNow + 110;
+        }
+      }
+    } else if (!l.valid) {
+      l.armed = false;
+    }
+    l.x = pt.x; l.y = pt.y; l.t = tNow; l.valid = true;
+    const sp = toScreen(pt);
+    l.trail.push(sp); if (l.trail.length > 7) l.trail.shift();
+  }
+}
+
+function toScreen(pt) { return { x: R.x + (mirror ? 1 - pt.x : pt.x) * R.w, y: R.y + pt.y * R.h }; }
+
+function fire(l, pt, ratio) {
+  const v = clamp(0.35 + (ratio - 1) * 0.3, 0.35, 1);
+  if (l.kind === "foot") {
+    const p = padById(l.pad);
+    trigger(p, v);
+  } else {
+    const s = toScreen(pt);
+    const p = findHandPad(s.x, s.y);
+    if (p) trigger(p, v);
+  }
+}
+
+/* ------------------------------------------------------------------ Render */
+function render() {
+  ctx.fillStyle = "#07080c";
+  ctx.fillRect(0, 0, W, H);
+  if (showVideo && video.readyState >= 2) {
+    ctx.save();
+    if (mirror) { ctx.translate(R.x + R.w, R.y); ctx.scale(-1, 1); ctx.drawImage(video, 0, 0, R.w, R.h); }
+    else ctx.drawImage(video, R.x, R.y, R.w, R.h);
+    ctx.restore();
+    ctx.fillStyle = "rgba(0,0,0,.38)";
+    ctx.fillRect(R.x, R.y, R.w, R.h);
+  }
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.direction = "rtl";
+  for (const p of PADS) {
+    const c = padCenter(p), r = padRadius(p);
+    p.flash *= 0.88; if (p.flash < 0.01) p.flash = 0;
+    ctx.beginPath(); ctx.arc(c.x, c.y, r * (1 + p.flash * 0.12), 0, Math.PI * 2);
+    ctx.fillStyle = hexA(p.color, 0.14 + p.flash * 0.6); ctx.fill();
+    ctx.lineWidth = 2 + p.flash * 3; ctx.strokeStyle = hexA(p.color, 0.85); ctx.stroke();
+    ctx.fillStyle = "rgba(255,255,255,.92)";
+    ctx.font = `600 ${Math.max(11, Math.min(15, r * 0.3))}px -apple-system,Arial`;
+    ctx.fillText(p.label, c.x, c.y);
+  }
+  for (const k in LIMBS) {
+    const l = LIMBS[k];
+    if (!l.valid || l.trail.length === 0) continue;
+    for (let i = 0; i < l.trail.length; i++) {
+      const q = l.trail[i], a = (i + 1) / l.trail.length;
+      ctx.beginPath(); ctx.arc(q.x, q.y, 3 + a * 7, 0, Math.PI * 2);
+      ctx.fillStyle = hexA(l.color, a * 0.55); ctx.fill();
+    }
+    const q = l.trail[l.trail.length - 1];
+    ctx.beginPath(); ctx.arc(q.x, q.y, 11, 0, Math.PI * 2);
+    ctx.lineWidth = 3; ctx.strokeStyle = l.armed ? "#fff" : l.color; ctx.stroke();
+  }
+}
+function hexA(h, a) {
+  const n = parseInt(h.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
+/* -------------------------------------------------------------------- Loop */
+let landmarker = null, lastVT = -1, frames = 0, fpsT = performance.now(), running = false;
+
+function loop() {
+  if (!running) return;
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVT) {
+    lastVT = video.currentTime;
+    const t = performance.now();
+    try {
+      const res = landmarker.detectForVideo(video, t);
+      if (res.landmarks && res.landmarks[0]) process(res.landmarks[0], t);
+      else for (const k in LIMBS) { LIMBS[k].valid = false; LIMBS[k].armed = false; }
+    } catch (e) { console.warn(e); }
+    frames++;
+  }
+  render();
+  const now = performance.now();
+  if (now - fpsT > 1000) { $("fps").textContent = frames + " fps"; frames = 0; fpsT = now; }
+  requestAnimationFrame(loop);
+}
+
+async function openCamera() {
+  if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60, min: 30 } },
+  });
+  video.srcObject = stream;
+  await video.play();
+  await new Promise(r => (video.videoWidth ? r() : video.addEventListener("loadedmetadata", r, { once: true })));
+  mirror = facing === "user";
+  lastVT = -1;
+  for (const k in LIMBS) Object.assign(LIMBS[k], { valid: false, armed: false, trail: [] });
+  layout();
+}
+
+async function makeLandmarker() {
+  const fileset = await FilesetResolver.forVisionTasks(WASM);
+  const opts = delegate => ({
+    baseOptions: { modelAssetPath: MODEL, delegate },
+    runningMode: "VIDEO", numPoses: 1,
+    minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+  });
+  try { return await PoseLandmarker.createFromOptions(fileset, opts("GPU")); }
+  catch (e) { console.warn("GPU failed, using CPU", e); return await PoseLandmarker.createFromOptions(fileset, opts("CPU")); }
+}
+
+$("start").addEventListener("click", async () => {
+  const btn = $("start");
+  btn.disabled = true;
+  try {
+    statusEl.textContent = "מפעיל סאונד…";
+    initAudio();
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("אין גישה למצלמה. האתר חייב להיפתח דרך https.");
+    statusEl.textContent = "מבקש גישה למצלמה…";
+    await openCamera();
+    statusEl.textContent = "טוען מודל זיהוי תנועה (פעם ראשונה לוקח כמה שניות)…";
+    landmarker = await makeLandmarker();
+    try { await navigator.wakeLock?.request("screen"); } catch (e) {}
+    $("overlay").style.display = "none";
+    $("bar").style.display = "flex";
+    running = true;
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    statusEl.textContent = "שגיאה: " + (e.message || e.name);
+    btn.disabled = false;
+  }
+});
+
+$("flip").addEventListener("click", async () => {
+  facing = facing === "user" ? "environment" : "user";
+  try { await openCamera(); } catch (e) { facing = facing === "user" ? "environment" : "user"; }
+});
+$("sens").addEventListener("input", e => { sens = +e.target.value; });
+$("vol").addEventListener("input", e => { volume = +e.target.value; if (master) master.gain.value = volume; });
+$("vidToggle").addEventListener("click", () => { showVideo = !showVideo; });
+
+// touch the pads to test the sounds
+canvas.addEventListener("pointerdown", e => {
+  if (!running) return;
+  const p = findHandPad(e.clientX, e.clientY, true);
+  if (p) trigger(p, 0.8);
+});
+
+document.addEventListener("visibilitychange", async () => {
+  if (!document.hidden) { try { await navigator.wakeLock?.request("screen"); } catch (e) {} if (ac && ac.state !== "running") ac.resume(); }
+});
+
+layout();
+</script>
+</body>
+</html>
